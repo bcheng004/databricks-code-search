@@ -6,6 +6,10 @@
 #
 #   full     validate -> deploy -> secret-check -> migrate(schema) -> run+activate ->
 #            grants(post-activation) -> optional first index -> banner.
+#
+#            The webui app's DEFINITION ships (bundle deploy) but the pipeline does NOT
+#            activate it or grant its SP — only the MCP app is brought up. Bringing webui up
+#            is a manual, opt-in step; the closing banner prints the exact commands.
 #   destroy  typed-confirm teardown of the whole bundle (irreversible Lakebase data loss).
 #
 # Single commands (smoke, index) live in the Makefile; this script owns only the ordering
@@ -95,7 +99,9 @@ wait_active() {
 }
 
 cmd_full() {
-	local app_name webui_app_name scope key file_path state app_sp_role webui_sp_role url webui_url
+	# webui_app_name is still derived: the banner names it in the manual bring-up hint, and
+	# req()'s non-empty guard keeps a broken bundle var failing early as before.
+	local app_name webui_app_name scope key file_path state app_sp_role url
 
 	# 1. Validate — already run above (the JSON derivation is the exit-0 gate).
 	if [ "$TARGET" = prod ]; then
@@ -109,20 +115,18 @@ cmd_full() {
 	key=$(req "$(jval github_token_secret_key)" "secret key")
 	file_path=$(req "$(jworkspace file_path)" "workspace file_path")
 
-	# 2. Build the webui wheel + refresh webui/uv.lock BEFORE deploy: Apps source sync (step 3)
-	#    uploads whatever is on disk at deploy time. The webui App installs on the uv path
-	#    (pyproject.toml + uv.lock, no requirements.txt) so it runs on Python 3.12; a stale/missing
-	#    wheel or lock means the webui app can't import `app.*` (or install) at start.
-	echo "deploy: [2/11] make webui-wheel"
-	make webui-wheel
-
-	# 3. Deploy — ships definitions (Lakebase project/endpoint/catalog, prod job_writer role,
+	# 2. Deploy — ships definitions (Lakebase project/endpoint/catalog, prod job_writer role,
 	#    secret scope, job, both app definitions). Does NOT start app compute.
-	echo "deploy: [3/11] bundle deploy -t $TARGET"
+	#
+	#    NOTE: the webui app is deliberately NOT activated by this pipeline (see the header).
+	#    `make webui-wheel` used to run here to stage webui/wheels/*.whl + webui/uv.lock before
+	#    this sync; it is unnecessary while webui is not activated. The indexing job's wheel is
+	#    NOT affected — DABs builds that itself via `artifacts.wheel` in databricks.yml.
+	echo "deploy: [2/8] bundle deploy -t $TARGET"
 	databricks bundle deploy -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
 
-	# 4. GitHub token secret check (indexing is optional for a running app).
-	echo "deploy: [4/11] GitHub token secret check (scope=$scope key=$key)"
+	# 3. GitHub token secret check (indexing is optional for a running app).
+	echo "deploy: [3/8] GitHub token secret check (scope=$scope key=$key)"
 	if databricks secrets list-secrets "$scope" -o json 2>/dev/null |
 		jq -e --arg k "$key" 'any(.[]; .key==$k)' >/dev/null 2>&1; then
 		echo "deploy: secret '$key' already present in scope '$scope'"
@@ -133,15 +137,15 @@ cmd_full() {
 			"or re-run deploy after setting it"
 	fi
 
-	# 5. Migrate (schema only) — alembic upgrade head as the developer identity. No grants yet:
-	#    neither app's SP pg role exists until its first activation (steps 6, 8). The developer
-	#    thereby owns the tables and needs no later job grant on dev.
-	echo "deploy: [5/11] make migrate (schema only)"
+	# 4. Migrate (schema only) — alembic upgrade head as the developer identity. No grants yet:
+	#    the MCP app's SP pg role does not exist until its first activation (step 5). The
+	#    developer thereby owns the tables and needs no later job grant on dev.
+	echo "deploy: [4/8] make migrate (schema only)"
 	make migrate TARGET="$TARGET"
 
-	# 6. Run the MCP app — ships app source AND starts compute; the app SP + its pg role
+	# 5. Run the MCP app — ships app source AND starts compute; the app SP + its pg role
 	#    materialize here.
-	echo "deploy: [6/11] bundle run code_search (ship source + start compute)"
+	echo "deploy: [5/8] bundle run code_search (ship source + start compute)"
 	databricks bundle run code_search -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
 	state=$(wait_active "$app_name")
 	if [ "$state" != ACTIVE ]; then
@@ -154,9 +158,9 @@ cmd_full() {
 			die "app '$app_name' never reached ACTIVE (last state: ${state:-unknown})"
 	fi
 
-	# 7. Grants for the MCP app (post-activation). APP_SP_ROLE is derived FRESH from apps get
+	# 6. Grants for the MCP app (post-activation). APP_SP_ROLE is derived FRESH from apps get
 	#    at this moment and guarded by req before it can ever reach validate_role.
-	echo "deploy: [7/11] grants (post-activation)"
+	echo "deploy: [6/8] grants (post-activation)"
 	app_sp_role=$(req "$(databricks apps get "$app_name" -o json |
 		jq -er '.service_principal_client_id')" "app SP client id")
 	# dev grants the app only (job_writer_role="" is falsy → migrate.py's `if job_env:` skips
@@ -178,35 +182,11 @@ cmd_full() {
 	retry 5 10 grant_attempt "$app_sp_role" "$job_writer_role" "$TARGET" ||
 		die "grants failed after retries (is the app SP role visible in pg_roles yet?)"
 
-	# 8. Run webui — same shape as step 6, second app, second SP, same first-activation
-	#    fallback.
-	echo "deploy: [8/11] bundle run webui (ship source + start compute)"
-	databricks bundle run webui -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
-	state=$(wait_active "$webui_app_name")
-	if [ "$state" != ACTIVE ]; then
-		echo "deploy: webui did not activate via bundle run; falling back to apps deploy" >&2
-		databricks apps deploy "$webui_app_name" --source-code-path "$file_path/webui"
-		databricks bundle run webui -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
-		state=$(wait_active "$webui_app_name")
-		[ "$state" = ACTIVE ] ||
-			die "app '$webui_app_name' never reached ACTIVE (last state: ${state:-unknown})"
-	fi
-
-	# 9. Grants for webui (post-activation) — same read-only grant as the MCP app's SP (step 7),
-	#    applied to webui's own SP. No job-writer role here: the job grant was already applied
-	#    in step 7 and is not re-applied per app (grant_attempt's job_role arg is "" → skipped,
-	#    same falsy-skip behavior as dev in step 7).
-	echo "deploy: [9/11] webui grants (post-activation)"
-	webui_sp_role=$(req "$(databricks apps get "$webui_app_name" -o json |
-		jq -er '.service_principal_client_id')" "webui app SP client id")
-	retry 5 10 grant_attempt "$webui_sp_role" "" "$TARGET" ||
-		die "webui grants failed after retries (is the webui app SP role visible in pg_roles yet?)"
-
-	# 10. First index — the config is the only source of truth, and only the job can resolve it
+	# 7. First index — the config is the only source of truth, and only the job can resolve it
 	#     (expanding orgs/users needs the GitHub API + the secret + the pydantic filters).
 	#     Non-fatal: a missing GitHub token (step 4 only warns) must not abort a deploy whose
 	#     apps are already ACTIVE and granted.
-	echo "deploy: [10/11] first index"
+	echo "deploy: [7/8] first index"
 	if databricks bundle run code_search_index -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}; then
 		echo "deploy: first index complete"
 	else
@@ -214,15 +194,17 @@ cmd_full() {
 			"then re-run 'make index TARGET=$TARGET'" >&2
 	fi
 
-	# 11. Final banner.
+	# 8. Final banner. No webui URL: its definition ships (step 2) but the pipeline never starts
+	#    its compute, so `apps get .url` would report an app that is not serving.
 	url=$(req "$(databricks apps get "$app_name" -o json | jq -er '.url')" "app url")
-	webui_url=$(req "$(databricks apps get "$webui_app_name" -o json | jq -er '.url')" "webui app url")
-	echo "deploy: [11/11] DONE — app URL: $url"
-	echo "deploy: DONE — webui URL: $webui_url"
+	echo "deploy: [8/8] DONE — app URL: $url"
+	echo "deploy: NOTE webui app '$webui_app_name' was deployed as a definition but NOT activated."
+	echo "deploy: To bring it up: make webui-wheel && databricks bundle run webui -t $TARGET"
+	echo "deploy: then grant its SP: APP_SP_ROLE=\$(databricks apps get $webui_app_name -o json |"
+	echo "deploy: jq -r .service_principal_client_id) make migrate TARGET=$TARGET ARGS=--apply-grants"
 	echo "deploy: reminder — the account-admin OAuth app connection (M2M) for the custom MCP app"
 	echo "deploy: cannot be created by the bundle; an account admin must create it before external"
-	echo "deploy: MCP clients (or the automated smoke MCP leg) can authenticate. The webui app"
-	echo "deploy: needs no such connection — it is a plain browser-facing app gated by CAN_USE."
+	echo "deploy: MCP clients (or the automated smoke MCP leg) can authenticate."
 }
 
 cmd_destroy() {

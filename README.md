@@ -366,8 +366,9 @@ connect-but-not-select fails as 503 instead of shipping green.
 
 ## Web UI
 
-`webui` is a second Databricks App, deployed and activated by the same
-`make deploy` pipeline as the MCP server. It is a browser-facing search UI: a FastAPI
+`webui` is a second Databricks App. Its definition ships with `make deploy`, but the
+pipeline does not activate it — bring it up with the opt-in steps in
+[Activating the web UI](#activating-the-web-ui). It is a browser-facing search UI: a FastAPI
 backend that imports the same `app.*` search stack in-process (own engine singleton, same
 `/api/search` → `search_code_payload` path plus keyset-cursor pagination for "load more"),
 and a React/Vite frontend with a committed production build
@@ -397,8 +398,9 @@ resolver details.
 ## Deploy
 
 `make deploy` (see [Quick start](#quick-start)) runs `scripts/deploy.sh full`, which
-deploys and activates **both** Databricks Apps in the bundle — the MCP server
-(`code_search`) and the [web UI](#web-ui) (`webui`). For prod, the job run-as SP is
+deploys and activates the MCP server app (`code_search`). The [web UI](#web-ui) (`webui`)
+app **definition** ships with the bundle, but the pipeline does not activate it — see
+[Activating the web UI](#activating-the-web-ui) below. For prod, the job run-as SP is
 mandatory:
 
 ```bash
@@ -407,31 +409,42 @@ JOB_RUN_AS_SP=<client-id> make deploy-prod
 
 The pipeline, in order:
 
-<img src="docs/diagrams/deploy-pipeline.png" alt="The eleven steps of deploy.sh full, with the migrate and grant steps split around each app's activation" width="720">
-
 1. **Validate** the bundle; for prod, assert `JOB_RUN_AS_SP` is non-empty.
-2. **Build the webui wheel** (`make webui-wheel`) so webui's source sync ships a fresh
-   `app.*` import.
-3. **Deploy** resources — Lakebase project, UC catalog, secret scope, job, both apps.
-   Compute is not started yet.
-4. **Seed the GitHub secret** if it is missing and `GITHUB_TOKEN` is set; otherwise warn
+2. **Deploy** resources — Lakebase project, UC catalog, secret scope, job, both app
+   definitions. Compute is not started yet.
+3. **Seed the GitHub secret** if it is missing and `GITHUB_TOKEN` is set; otherwise warn
    and continue.
-5. **Migrate** the schema as the deploying identity, *without* grants.
-6. **Activate the MCP app** via `bundle run`, then poll for `ACTIVE` (15s × 10).
-7. **Apply grants — MCP app** — read-only for its app SP, write for the job SP on prod.
-8. **Activate webui** via `bundle run`, then poll for `ACTIVE` (15s × 10).
-9. **Apply grants — webui** — read-only for its app SP.
-10. **Index** — always runs; a failure warns without aborting the deploy.
-11. **Print both app URLs** and the reminder about the MCP app's OAuth app connection.
+4. **Migrate** the schema as the deploying identity, *without* grants.
+5. **Activate the MCP app** via `bundle run`, then poll for `ACTIVE` (15s × 10).
+6. **Apply grants — MCP app** — read-only for its app SP, write for the job SP on prod.
+7. **Index** — always runs; a failure warns without aborting the deploy.
+8. **Print the app URL**, the webui bring-up hint, and the reminder about the MCP app's
+   OAuth app connection.
 
-Steps 5/7 and 8/9 are split the same way for each app: a service principal's Postgres role
-does not exist until that app first activates, so granting before activation cannot work —
-each grant pass runs after its app's activation step and retries (5 × 10s) to absorb
-role-visibility lag.
+Steps 4 and 6 are split around step 5 deliberately: a service principal's Postgres role
+does not exist until its app first activates, so granting before activation cannot work —
+the grant pass runs after activation and retries (5 × 10s) to absorb role-visibility lag.
 
-If step 6 or step 8 never reaches `ACTIVE`, the script falls back to
+If step 5 never reaches `ACTIVE`, the script falls back to
 `databricks apps deploy <app> --source-code-path`, re-runs `bundle run`, and re-probes. The
 script calls this the first-activation fallback.
+
+### Activating the web UI
+
+The webui app is deployed as a definition but left stopped, so bringing it up is an
+explicit opt-in. `make webui-wheel` is required first: the webui App installs on the uv
+path and needs a freshly staged `webui/wheels/*.whl` + `webui/uv.lock`.
+
+```bash
+make webui-wheel
+databricks bundle run webui -t dev
+APP_SP_ROLE=$(databricks apps get webui-code-search -o json \
+  | jq -r .service_principal_client_id) make migrate TARGET=dev ARGS=--apply-grants
+```
+
+The grant is what the removed pipeline step used to do — without it the app starts but
+`/ready` returns 503 on a missing `SELECT`. See
+[`docs/runbooks/webui.md`](docs/runbooks/webui.md).
 
 ## Configuring what gets indexed
 
