@@ -10,23 +10,76 @@ caller of the MCP endpoint is allowed to read.
 
 ## Quick start
 
+**1. Clone and install.** Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
 ```bash
 git clone git@github.com:IceRhymers/databricks-code-search.git && cd databricks-code-search
-make install                 # needs Python 3.12+ and uv
-$EDITOR config.yaml          # pick what to index — the template ships with nothing selected
-export GITHUB_TOKEN=ghp_...  # so deploy can seed the secret scope
-make deploy TARGET=dev       # full pipeline: deploy, migrate, activate, grants, first index
+make install
 ```
 
-Deployed with `config.yaml` unedited, the indexer fails fast with `connection selects
-nothing` and the corpus stays empty — uncomment `users:`/`orgs:`/`repos:` and fill in
-your own first. See [Configuring what gets indexed](#configuring-what-gets-indexed).
+**2. Authenticate the Databricks CLI.** Interactive browser flow. The profile name you use
+here is the one you pass to every `make` command as `PROFILE=<name>`:
 
-`make deploy` needs an authenticated Databricks CLI (`databricks auth login`), and a few
-one-time pieces cannot be scripted at all — those are next.
+```bash
+databricks auth login -p <profile> --host https://<workspace-host>
+databricks auth describe -p <profile>   # confirm it resolved to the right workspace
+```
 
-Once it is deployed, point a client at it: configure an MCP client, then Claude Code can install
-an optional skill plugin with best practices — see
+The Makefile defaults to `PROFILE=DEFAULT` and exports it as `DATABRICKS_CONFIG_PROFILE`,
+so if you logged in under any other name you must pass `PROFILE=<name>` — otherwise every
+command silently targets the wrong workspace (or an unauthenticated one).
+
+**3. Export the GitHub token.** A token that can read the repos you intend to index.
+`make deploy` seeds it into the bundle's secret scope for you:
+
+```bash
+export GITHUB_TOKEN=ghp_...
+```
+
+Without it the deploy still succeeds and the app still serves, but indexing has no
+credential and the corpus stays empty. You can add it later with `make set-secrets`.
+
+**4. Pick what to index, then deploy.**
+
+```bash
+$EDITOR config.yaml                      # the template ships with nothing selected
+make deploy TARGET=dev PROFILE=<profile> # deploy, migrate, activate, grants, first index
+```
+
+With `config.yaml` unedited the indexer fails fast (`connection selects nothing`) and the
+corpus stays empty — uncomment `users:`/`orgs:`/`repos:` and fill in your own first. See
+[Configuring what gets indexed](#configuring-what-gets-indexed).
+
+> [!IMPORTANT]
+> **Expect the first `make deploy` on a brand-new Lakebase project to FAIL**, at the
+> migrate step, with:
+>
+> ```
+> lakebase_vector must be loaded via shared_preload_libraries
+> ```
+>
+> This is by design, not a misconfiguration — semantic search is default-on, and its DDL
+> needs **Lakebase Search** enabled on the project first. The whole migration runs in one
+> transaction, so it rolls back cleanly and leaves the database empty; there is nothing to
+> undo before retrying.
+>
+> Enable it once, per project
+> ([docs](https://docs.databricks.com/aws/en/oltp/projects/lakebase-search#enable-lakebase-search)):
+>
+> 1. Open your Lakebase project → **Settings** in the left nav.
+> 2. Find the **Lakebase Search** section.
+> 3. Click **Enable Lakebase Search**.
+>
+> Requires Postgres 16+, and beta access granted by your Databricks account representative.
+> It **restarts all computes in the project** (dropping active connections) and **cannot be
+> turned off once enabled**. Not settable via the bundle, the CLI, or the API.
+>
+> Then re-run `make deploy TARGET=dev PROFILE=<profile>` — it is idempotent and picks up
+> where it left off. See [Manual prerequisites](#manual-prerequisites) item 4.
+
+A few one-time pieces cannot be scripted — see [Manual prerequisites](#manual-prerequisites)
+next. Once deployed, point a client at it: configure an MCP client, then Claude Code can
+install an optional skill plugin with best practices — see
 [Connecting a client](#connecting-a-client).
 
 ## Manual prerequisites
@@ -64,13 +117,27 @@ secret scope (`code-search` / `github_token` by default). `make deploy` will do 
 you if `GITHUB_TOKEN` is exported; without it the deploy still succeeds and the app still
 serves, but indexing has no credential and the corpus stays empty.
 
-**4. Lakebase Search preload (stated project assumption).** The Lakebase project's
-Databricks-managed `shared_preload_libraries` must already include
-`lakebase_vector,lakebase_text` — semantic search is default-on and its DDL rides
-`make migrate`, which fails loudly (`must be loaded via shared_preload_libraries`) on a
-project without it. Not settable through the bundle or the API; requested out-of-band per
-project, and **irreversible**. See
-[`docs/runbooks/semantic-enablement.md`](docs/runbooks/semantic-enablement.md).
+**4. Lakebase Search (gates `make migrate` / `make deploy`).** The Lakebase project's
+Databricks-managed `shared_preload_libraries` must include `lakebase_vector,lakebase_text`
+before the schema can be created. Semantic search is default-on and its DDL rides
+`make migrate`, so **the first `make deploy` against a project without this fails** with
+`lakebase_vector must be loaded via shared_preload_libraries`. That error is the intended
+signal, and the failed migration rolls back in full — fix the prerequisite and re-run.
+
+Enable it in the project's UI — **Settings → Lakebase Search → Enable Lakebase Search**
+([docs](https://docs.databricks.com/aws/en/oltp/projects/lakebase-search#enable-lakebase-search)).
+Requires Postgres 16+ and beta access from your Databricks account representative.
+Enabling **restarts every compute in the project** and is **one-way — it cannot be turned
+off**. It is not settable through the bundle, the CLI, or the API (attempting it returns
+`setting cannot be changed`), and it is per-project: `dev` and `prod` share one project by
+default, but a separate CI project needs its own. Verify with:
+
+```sql
+SHOW shared_preload_libraries;  -- must list lakebase_vector and lakebase_text
+```
+
+See [`docs/runbooks/semantic-enablement.md`](docs/runbooks/semantic-enablement.md) for the
+full rationale and the opt-out path if you would rather not run semantic search at all.
 
 ## Setting this up with an agent
 
@@ -78,24 +145,33 @@ Setup splits cleanly between what a coding agent can do and what needs a human. 
 are an agent bootstrapping this project, do the following yourself:
 
 1. Clone the repo and run `make install` (needs Python 3.12+ and `uv`).
-2. Edit `config.yaml`: uncomment and fill `users:` / `orgs:` / `repos:` under
+2. Confirm the CLI is authenticated before anything that touches the workspace:
+   `databricks auth describe -p <profile>`. If it errors, stop and ask your human to run
+   `databricks auth login -p <profile>` — it is an interactive browser flow you cannot
+   complete yourself.
+3. Edit `config.yaml`: uncomment and fill `users:` / `orgs:` / `repos:` under
    `connections`. The file documents every knob inline.
-3. Run `make lint && make test` to verify the checkout.
-4. Deploy with `make deploy TARGET=dev` (add `PROFILE=<name>` for a non-default
-   Databricks CLI profile).
-5. Once you have a token (below): `export GITHUB_TOKEN=<token> && make set-secrets`,
+4. Run `make lint && make test` to verify the checkout.
+5. Deploy with `make deploy TARGET=dev PROFILE=<profile>`. Pass `PROFILE` on every `make`
+   command unless the profile is literally named `DEFAULT`. **On a brand-new Lakebase
+   project expect this to fail at the migrate step** with `lakebase_vector must be loaded
+   via shared_preload_libraries` — do not try to work around it; ask your human to enable
+   Lakebase Search (prerequisite 4), then re-run the same command.
+6. Once you have a token (below): `export GITHUB_TOKEN=<token> && make set-secrets`,
    then `make index TARGET=dev` to populate the corpus.
-6. Verify with `make smoke TARGET=dev ARGS=--expect-indexed`.
+7. Verify with `make smoke TARGET=dev ARGS=--expect-indexed`.
 
 Ask your human for the pieces you cannot do yourself:
 
 - **A GitHub token** that can read the repositories being indexed. The human only
   supplies the value; you write it into the secret scope with `make set-secrets`
   (scope `code-search`, key `github_token` by default).
-- **Databricks CLI auth** — `databricks auth login --host https://<workspace-host>` is
-  an interactive browser flow.
+- **Databricks CLI auth** — `databricks auth login -p <profile> --host
+  https://<workspace-host>` is an interactive browser flow.
 - **The account-admin prerequisites above** — service principals (always), the OAuth
-  app connection (only for native MCP OAuth), and the Lakebase preload confirmation.
+  app connection (only for native MCP OAuth), and **Lakebase Search enablement**
+  (prerequisite 4). The last one is a UI-only, irreversible, compute-restarting action a
+  human must take; you cannot script it, and `make deploy` cannot succeed without it.
 
 ## Architecture
 
@@ -572,10 +648,10 @@ shim that attaches a Databricks OAuth bearer from your **existing CLI profile** 
 trick `make smoke` uses. Because it never runs the MCP OAuth flow, it needs no app
 connection and no redirect URLs, which skips prerequisite 2 entirely.
 
-Authenticate the CLI once:
+Authenticate the CLI once — same profile you used in [Quick start](#quick-start):
 
 ```bash
-databricks auth login --host https://<workspace-host>
+databricks auth login -p <profile> --host https://<workspace-host>
 ```
 
 #### Claude Code: install the optional skill plugin
