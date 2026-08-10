@@ -29,3 +29,4 @@ node_modules/
 uv.lock
 .isaac
 webui
+.vscode
