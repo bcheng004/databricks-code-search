@@ -29,7 +29,7 @@ drops them.
 Queries are scoped to a repo's default branch **unless** the query names a branch explicitly:
 `search_code`/`semantic_search`'s `branch` parameter, or a `branch:<name>` atom in the
 `search_code` query string. See the [README's query-language section](../../README.md#query-language)
-and [MCP tools table](../../README.md#mcp-tools) for the caller-facing syntax; this runbook
+and [MCP tools table](../mcp.md#mcp-tools) for the caller-facing syntax; this runbook
 covers the indexing/deploy side.
 
 ## 2. Configuring which branches get indexed

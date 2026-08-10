@@ -5,17 +5,19 @@
 
 ## Purpose
 
-Operator-facing documentation that does not belong in the README. This directory holds no
-prose of its own — it is a container for two subdirectories: `runbooks/` (deep operational
-runbooks the README links into at specific anchors) and `diagrams/` (Graphviz `.dot`
-sources plus their committed PNG renders, embedded in the README). The README remains the
-entry point; files here carry the detail — deploy coupling, failure modes, 2am recovery
+Operator-facing documentation that does not belong in the README. It holds one top-level
+document — `mcp.md` (the MCP server app: bring-up, tool surface, response-size contract, and
+client setup, relocated out of the README) — plus two subdirectories: `runbooks/` (deep
+operational runbooks the README links into at specific anchors) and `diagrams/` (Graphviz
+`.dot` sources plus their committed PNG renders, embedded in the README). The README remains
+the entry point; files here carry the detail — deploy coupling, failure modes, 2am recovery
 procedures, and the rendered architecture/deploy diagrams.
 
 ## Key Files
 
 | File | Description |
 |------|-------------|
+| `mcp.md` | The MCP server app: activation (`make deploy-activate`), MCP tools, response-size limits, and connecting a client. README links into it at `#mcp-tools` and elsewhere. |
 | `runbooks/AGENTS.md` | Guide to the operational runbooks subdirectory |
 | `diagrams/AGENTS.md` | Guide to the Graphviz diagram sources and committed PNGs |
 

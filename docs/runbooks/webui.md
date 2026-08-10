@@ -6,11 +6,26 @@ frontend) that sits alongside the MCP app (`code_search`) and reads the same Lak
 read-only. It shares no code path with MCP client auth and needs none of the MCP app's
 out-of-band OAuth app connection prerequisite.
 
-## Deploy and URL
+## Deploy and activation
 
-`make deploy` / `scripts/deploy.sh full` provisions and activates both apps in one pipeline
-(see the README's Deploy section for the full step list). The webui app's URL is printed at
-the final banner alongside the MCP app's, and afterwards:
+The webui app's **definition** ships with `make deploy` / `scripts/deploy.sh deploy-only`
+(and with the full `scripts/deploy.sh full` pipeline), but neither activates it — the webui
+app is deployed as a definition and left stopped, so bringing it up is an explicit opt-in.
+
+`make webui-wheel` is required first: the webui App installs on the uv path and needs a
+freshly staged `webui/wheels/*.whl` + `webui/uv.lock`.
+
+```bash
+make webui-wheel
+databricks bundle run webui -t dev
+APP_SP_ROLE=$(databricks apps get webui-code-search -o json \
+  | jq -r .service_principal_client_id) make migrate TARGET=dev ARGS=--apply-grants
+```
+
+The grant is what an activated app needs to read Lakebase — without it the app starts but
+`/ready` returns 503 on a missing `SELECT`.
+
+Its URL, once activated:
 
 ```bash
 databricks apps get "$(databricks bundle validate -t dev -o json | jq -r '.variables.webui_app_name.value')" -o json | jq -r '.url'
