@@ -10,10 +10,11 @@
 #               The webui app's DEFINITION ships (bundle deploy) but the pipeline does NOT
 #               activate it or grant its SP — only the MCP app is brought up. Bringing webui
 #               up is a manual, opt-in step; the closing banner prints the exact commands.
-#   deploy-only validate -> deploy -> secret-check -> migrate(schema) -> banner. Ships EVERY
-#               resource DEFINITION and migrates the schema, then STOPS: no `bundle run`, no
-#               grants, no first index — NO app compute is ever started. This is what
-#               `make deploy` runs. Use `full` to also activate + grant + index.
+#   deploy-only validate -> deploy -> secret-check -> migrate(schema) -> first index -> banner.
+#               Ships EVERY resource DEFINITION, migrates the schema, and runs the indexing job
+#               once to populate the corpus. Does NOT start app compute and applies no app SP
+#               grants — no `bundle run` for either app. This is what `make deploy` runs. Use
+#               `full` to additionally activate + grant the MCP app.
 #   destroy     typed-confirm teardown of the whole bundle (irreversible Lakebase data loss).
 #
 # Single commands (smoke, index) live in the Makefile; this script owns only the ordering
@@ -221,9 +222,11 @@ cmd_full() {
 }
 
 cmd_deploy_only() {
-	# Deploy every resource DEFINITION and migrate the schema, then STOP. No `bundle run`,
-	# no grants, no first index — no app compute is ever started. Mirrors steps 1-4 of
-	# cmd_full exactly (same guards, same order); it just never proceeds to activation.
+	# Deploy every resource DEFINITION, migrate the schema, and run the indexing job once —
+	# but never start APP compute. No `bundle run` for either app, no app SP grants. Mirrors
+	# steps 1-4 of cmd_full, then runs the same non-fatal first-index step (cmd_full step 7).
+	# The index job is deployed and runnable here because on dev it runs as the deploying
+	# developer (who owns the tables from step 4's migrate) — no app-activation grant needed.
 	local app_name webui_app_name scope key
 
 	# 1. Validate — already run above (the JSON derivation is the exit-0 gate).
@@ -239,23 +242,39 @@ cmd_deploy_only() {
 
 	# 2. Deploy — ships definitions (Lakebase project/endpoint/catalog, prod job_writer role,
 	#    secret scope, job, BOTH app definitions). Does NOT start app compute.
-	echo "deploy: [2/4] bundle deploy -t $TARGET (definitions only; no app compute started)"
+	echo "deploy: [2/5] bundle deploy -t $TARGET (definitions only; no app compute started)"
 	databricks bundle deploy -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
 
 	# 3. GitHub token secret check (indexing is optional; never aborts a deploy).
-	echo "deploy: [3/4] GitHub token secret check (scope=$scope key=$key)"
+	echo "deploy: [3/5] GitHub token secret check (scope=$scope key=$key)"
 	secret_check "$scope" "$key"
 
 	# 4. Migrate (schema only) — alembic upgrade head as the developer identity. No grants:
 	#    no app SP pg role exists (no app was activated), and on dev the developer owns the
 	#    tables. Grants happen only when an app is later brought up (see the banner).
-	echo "deploy: [4/4] make migrate (schema only)"
+	echo "deploy: [4/5] make migrate (schema only)"
 	make migrate TARGET="$TARGET"
+
+	# 5. First index — run the job once so the corpus is populated. The config is the only
+	#    source of truth, and only the job can resolve it (expanding orgs/users needs the
+	#    GitHub API + the secret + the pydantic filters). Non-fatal: a missing GitHub token
+	#    (step 3 only warns) or, on prod, an ungranted job writer SP must not abort a deploy
+	#    whose definitions and schema are already in place. On prod the job runs as the
+	#    job_run_as_sp, whose Postgres writer grant is NOT applied by deploy-only (that rides
+	#    app activation), so a fresh-prod first index can fail here and warn — re-run after
+	#    the app is brought up (scripts/deploy.sh full) grants it.
+	echo "deploy: [5/5] first index"
+	if databricks bundle run code_search_index -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}; then
+		echo "deploy: first index complete"
+	else
+		echo "deploy: WARNING first index failed — check config.yaml and the GitHub token" \
+			"(and, on prod, that the job writer SP is granted), then re-run 'make index TARGET=$TARGET'" >&2
+	fi
 
 	# Closing banner. Nothing is serving: both app definitions shipped but neither's compute
 	# was started, so there is no app URL to print. Spell out how to bring each app up.
-	echo "deploy: DONE — resource definitions deployed and schema migrated; NO app was activated."
-	echo "deploy: To bring up the MCP app (activate + grant + first index): scripts/deploy.sh full $TARGET"
+	echo "deploy: DONE — definitions deployed, schema migrated, index job run; NO app was activated."
+	echo "deploy: To bring up the MCP app (activate + grant): scripts/deploy.sh full $TARGET"
 	echo "deploy:   or just activate it: databricks bundle run code_search -t $TARGET"
 	echo "deploy: To bring up the webui app: make webui-wheel && databricks bundle run webui -t $TARGET"
 	echo "deploy: After activating an app, grant its SP:"

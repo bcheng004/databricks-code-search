@@ -51,7 +51,7 @@ migration: ## Autogenerate a revision against a disposable Lakebase branch: make
 	@test -n "$$LAKEBASE_ENDPOINT" || (echo "migration requires LAKEBASE_ENDPOINT pointing at a disposable Lakebase branch (scripts/ci_branch.py up); never autogenerate against the production branch" && exit 1)
 	uv run alembic revision --autogenerate -m "$(MSG)"
 
-deploy: ## Deploy all resource definitions + migrate schema on TARGET; does NOT activate/run any app (scripts/deploy.sh deploy-only). To also activate+grant+index, use `make deploy-activate`.
+deploy: ## Deploy all resource definitions + migrate schema + run the indexing job once on TARGET; does NOT activate/run any app (scripts/deploy.sh deploy-only). To also activate+grant the MCP app, use `make deploy-activate`.
 	bash scripts/deploy.sh deploy-only $(TARGET)
 
 deploy-activate: ## Deploy AND activate the app on TARGET via the full ordered pipeline (scripts/deploy.sh full)

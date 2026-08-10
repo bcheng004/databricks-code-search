@@ -43,7 +43,7 @@ credential and the corpus stays empty. You can add it later with `make set-secre
 
 ```bash
 $EDITOR config.yaml                      # the template ships with nothing selected
-make deploy TARGET=dev PROFILE=<profile> # deploy all resource definitions + migrate schema
+make deploy TARGET=dev PROFILE=<profile> # deploy definitions, migrate schema, run indexing job once
 ```
 
 With `config.yaml` unedited the indexer fails fast (`connection selects nothing`) and the
@@ -78,9 +78,9 @@ corpus stays empty — uncomment `users:`/`orgs:`/`repos:` and fill in your own 
 > where it left off. See [Manual prerequisites](#manual-prerequisites) item 4.
 
 A few one-time pieces cannot be scripted — see [Manual prerequisites](#manual-prerequisites)
-next. `make deploy` ships the resource definitions and migrates the schema but does not start
-any app compute; to activate the MCP server app and connect a client, see
-[`docs/mcp.md`](docs/mcp.md).
+next. `make deploy` ships the resource definitions, migrates the schema, and runs the indexing
+job once to populate the corpus — but it does **not** start any app compute. To activate the
+MCP server app and connect a client, see [`docs/mcp.md`](docs/mcp.md).
 
 ## Manual prerequisites
 
@@ -158,9 +158,11 @@ are an agent bootstrapping this project, do the following yourself:
    project expect this to fail at the migrate step** with `lakebase_vector must be loaded
    via shared_preload_libraries` — do not try to work around it; ask your human to enable
    Lakebase Search (prerequisite 4), then re-run the same command.
-6. Once you have a token (below): `export GITHUB_TOKEN=<token> && make set-secrets`,
-   then `make index TARGET=dev` to populate the corpus (the indexing job runs from the
-   definition `make deploy` shipped — no app activation needed).
+6. `make deploy` runs the indexing job once as its last step, so a corpus is populated as
+   long as the GitHub token is set (below) before you deploy. If you added the token after
+   deploying, `export GITHUB_TOKEN=<token> && make set-secrets` then re-run `make index
+   TARGET=dev` to populate it (no app activation needed — the job runs from the shipped
+   definition).
 7. `make deploy` starts no app compute. To serve the corpus, activate the MCP app with
    `make deploy-activate TARGET=dev` — see [`docs/mcp.md`](docs/mcp.md).
 8. Verify with `make smoke TARGET=dev ARGS=--expect-indexed` (needs the app activated).
@@ -333,31 +335,37 @@ event loop.
 ## Deploy
 
 `make deploy` (see [Quick start](#quick-start)) runs `scripts/deploy.sh deploy-only`, which
-ships **all resource definitions** and migrates the schema, then stops. It starts no app
-compute. In order:
+ships **all resource definitions**, migrates the schema, and runs the indexing job once. It
+does **not** start any app compute. In order:
 
 1. **Validate** the bundle; for prod, assert `JOB_RUN_AS_SP` is non-empty.
 2. **Deploy** resources — Lakebase project, UC catalog, secret scope, job, both app
-   definitions. Compute is not started.
+   definitions. App compute is not started.
 3. **Seed the GitHub secret** if it is missing and `GITHUB_TOKEN` is set; otherwise warn
    and continue.
 4. **Migrate** the schema as the deploying identity, *without* grants.
+5. **Index** — run the indexing job once to populate the corpus. Non-fatal: a missing GitHub
+   token (or, on prod, an ungranted job writer SP — see below) warns without aborting the
+   deploy.
 
-That is the whole of `make deploy`: definitions on the workspace and a migrated schema, with
-nothing running. Bringing an app up (activation, grants, first index) is a separate,
-explicit step per app:
+That is the whole of `make deploy`: definitions on the workspace, a migrated schema, and a
+populated corpus — but no serving app. Bringing an app up (activation + grants) is a
+separate, explicit step per app:
 
 - **MCP server app** (`code_search`) — `make deploy-activate` runs the full
-  `scripts/deploy.sh full` pipeline (steps 1–4 above, then activate → grant → first index).
+  `scripts/deploy.sh full` pipeline (steps 1–5 above, plus activate → grant the app SP).
   For prod, the job run-as SP is mandatory: `JOB_RUN_AS_SP=<client-id> make deploy-prod`.
   See [`docs/mcp.md`](docs/mcp.md) for the full step list and the first-activation fallback.
 - **Web UI app** (`webui`) — its definition ships here too but is never activated by any
   pipeline. Bring it up with the opt-in steps in
   [`docs/runbooks/webui.md`](docs/runbooks/webui.md).
 
-Grants are split out from the schema migration deliberately: a service principal's Postgres
+App SP grants are split out from `make deploy` deliberately: a service principal's Postgres
 role does not exist until its app first activates, so a grant pass can only run after
-activation — which is why it lives in the per-app bring-up, not in `make deploy`.
+activation — which is why it lives in the per-app bring-up. The **dev** indexing job needs no
+such grant: it runs as the deploying developer, who owns the tables from the migrate step. On
+**prod** the job runs as the job writer SP, whose grant rides app activation — so step 5 above
+can warn on a fresh prod until `make deploy-prod`/`deploy-activate` has granted it.
 
 ## Configuring what gets indexed
 
@@ -450,10 +458,11 @@ make smoke TARGET=dev ARGS=--enable-mcp            # also drive a real search_co
 ```
 
 Smoke-testing hits the deployed app, so it needs the MCP app **activated** first
-(`make deploy-activate`; see [`docs/mcp.md`](docs/mcp.md)) — `make deploy` alone ships only
-the definition. `--enable-mcp` additionally needs a populated corpus. `/ready` is the grant
-oracle here — the direct-SQL check runs as the deploying identity and proves connectivity
-only, so it will pass even when the app SP is missing its SELECT grant.
+(`make deploy-activate`; see [`docs/mcp.md`](docs/mcp.md)) — `make deploy` ships the app
+definition and populates the corpus but never starts the app's compute. `--enable-mcp`
+additionally needs a populated corpus. `/ready` is the grant oracle here — the direct-SQL
+check runs as the deploying identity and proves connectivity only, so it will pass even when
+the app SP is missing its SELECT grant.
 
 ## Local development
 
