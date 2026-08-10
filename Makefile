@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: install run test test-integration lint fmt fmt-check requirements clean help migrate migration set-secrets deploy deploy-prod smoke index destroy diagrams webui-wheel webui-build webui-test webui-verify-dist plugin-validate
+.PHONY: install run test test-integration lint fmt fmt-check requirements clean help migrate migration set-secrets deploy deploy-activate deploy-prod smoke index destroy diagrams webui-wheel webui-build webui-test webui-verify-dist plugin-validate
 
 # Secret scope/key for `set-secrets`. These MUST match the bundle variables
 # `github_token_secret_scope` / `github_token_secret_key` in databricks.yml
@@ -51,7 +51,10 @@ migration: ## Autogenerate a revision against a disposable Lakebase branch: make
 	@test -n "$$LAKEBASE_ENDPOINT" || (echo "migration requires LAKEBASE_ENDPOINT pointing at a disposable Lakebase branch (scripts/ci_branch.py up); never autogenerate against the production branch" && exit 1)
 	uv run alembic revision --autogenerate -m "$(MSG)"
 
-deploy: ## Deploy + activate the app on TARGET via the full ordered pipeline (scripts/deploy.sh)
+deploy: ## Deploy all resource definitions + migrate schema on TARGET; does NOT activate/run any app (scripts/deploy.sh deploy-only). To also activate+grant+index, use `make deploy-activate`.
+	bash scripts/deploy.sh deploy-only $(TARGET)
+
+deploy-activate: ## Deploy AND activate the app on TARGET via the full ordered pipeline (scripts/deploy.sh full)
 	bash scripts/deploy.sh full $(TARGET)
 
 deploy-prod: ## Deploy + activate on prod (requires JOB_RUN_AS_SP=<job run-as SP client id>)

@@ -2,15 +2,19 @@
 #
 # deploy.sh — the ordering engine for the code-search bundle.
 #
-# Usage: deploy.sh <full|destroy> [TARGET]   (TARGET defaults to dev)
+# Usage: deploy.sh <full|deploy-only|destroy> [TARGET]   (TARGET defaults to dev)
 #
-#   full     validate -> deploy -> secret-check -> migrate(schema) -> run+activate ->
-#            grants(post-activation) -> optional first index -> banner.
+#   full        validate -> deploy -> secret-check -> migrate(schema) -> run+activate ->
+#               grants(post-activation) -> optional first index -> banner.
 #
-#            The webui app's DEFINITION ships (bundle deploy) but the pipeline does NOT
-#            activate it or grant its SP — only the MCP app is brought up. Bringing webui up
-#            is a manual, opt-in step; the closing banner prints the exact commands.
-#   destroy  typed-confirm teardown of the whole bundle (irreversible Lakebase data loss).
+#               The webui app's DEFINITION ships (bundle deploy) but the pipeline does NOT
+#               activate it or grant its SP — only the MCP app is brought up. Bringing webui
+#               up is a manual, opt-in step; the closing banner prints the exact commands.
+#   deploy-only validate -> deploy -> secret-check -> migrate(schema) -> banner. Ships EVERY
+#               resource DEFINITION and migrates the schema, then STOPS: no `bundle run`, no
+#               grants, no first index — NO app compute is ever started. This is what
+#               `make deploy` runs. Use `full` to also activate + grant + index.
+#   destroy     typed-confirm teardown of the whole bundle (irreversible Lakebase data loss).
 #
 # Single commands (smoke, index) live in the Makefile; this script owns only the ordering
 # that must not be reordered. Every derived value is guarded (jq -er / non-empty / != null)
@@ -55,10 +59,27 @@ grant_attempt() {
 	APP_SP_ROLE="$1" JOB_WRITER_ROLE="$2" make migrate TARGET="$3" ARGS=--apply-grants
 }
 
+# secret_check <scope> <key>: ensure the GitHub token secret exists in the bundle's scope.
+# Present -> report; absent + GITHUB_TOKEN set -> write it; absent + unset -> warn only.
+# Indexing is optional for a running app, so a missing token never aborts a deploy. Shared by
+# the `full` and `deploy-only` paths so the logic can't drift between them.
+secret_check() {
+	local scope="$1" key="$2"
+	if databricks secrets list-secrets "$scope" -o json 2>/dev/null |
+		jq -e --arg k "$key" 'any(.[]; .key==$k)' >/dev/null 2>&1; then
+		echo "deploy: secret '$key' already present in scope '$scope'"
+	elif [ -n "${GITHUB_TOKEN:-}" ]; then
+		make set-secrets SECRET_SCOPE="$scope" SECRET_KEY="$key"
+	else
+		echo "deploy: WARNING indexer will find no token — set GITHUB_TOKEN + 'make set-secrets'," \
+			"or re-run deploy after setting it"
+	fi
+}
+
 SUB="${1:-}"
 TARGET="${2:-dev}"
 
-[ -n "$SUB" ] || die "usage: deploy.sh <full|destroy> [TARGET]"
+[ -n "$SUB" ] || die "usage: deploy.sh <full|deploy-only|destroy> [TARGET]"
 
 # Prod threads --var job_run_as_sp (the writer SP); dev has no vars. One derivation idiom,
 # mirrored from the `migrate` Makefile target.
@@ -127,15 +148,7 @@ cmd_full() {
 
 	# 3. GitHub token secret check (indexing is optional for a running app).
 	echo "deploy: [3/8] GitHub token secret check (scope=$scope key=$key)"
-	if databricks secrets list-secrets "$scope" -o json 2>/dev/null |
-		jq -e --arg k "$key" 'any(.[]; .key==$k)' >/dev/null 2>&1; then
-		echo "deploy: secret '$key' already present in scope '$scope'"
-	elif [ -n "${GITHUB_TOKEN:-}" ]; then
-		make set-secrets SECRET_SCOPE="$scope" SECRET_KEY="$key"
-	else
-		echo "deploy: WARNING indexer will find no token — set GITHUB_TOKEN + 'make set-secrets'," \
-			"or re-run deploy after setting it"
-	fi
+	secret_check "$scope" "$key"
 
 	# 4. Migrate (schema only) — alembic upgrade head as the developer identity. No grants yet:
 	#    the MCP app's SP pg role does not exist until its first activation (step 5). The
@@ -207,6 +220,49 @@ cmd_full() {
 	echo "deploy: MCP clients (or the automated smoke MCP leg) can authenticate."
 }
 
+cmd_deploy_only() {
+	# Deploy every resource DEFINITION and migrate the schema, then STOP. No `bundle run`,
+	# no grants, no first index — no app compute is ever started. Mirrors steps 1-4 of
+	# cmd_full exactly (same guards, same order); it just never proceeds to activation.
+	local app_name webui_app_name scope key
+
+	# 1. Validate — already run above (the JSON derivation is the exit-0 gate).
+	if [ "$TARGET" = prod ]; then
+		# Mirror the deploy-prod guard: an empty value would create a broken NO-LOGIN role.
+		[ -n "${JOB_RUN_AS_SP:-}" ] ||
+			die "prod deploy requires JOB_RUN_AS_SP=<job run-as SP client id>"
+	fi
+	app_name=$(req "$(jval app_name)" "app name")
+	webui_app_name=$(req "$(jval webui_app_name)" "webui app name")
+	scope=$(req "$(jval github_token_secret_scope)" "secret scope")
+	key=$(req "$(jval github_token_secret_key)" "secret key")
+
+	# 2. Deploy — ships definitions (Lakebase project/endpoint/catalog, prod job_writer role,
+	#    secret scope, job, BOTH app definitions). Does NOT start app compute.
+	echo "deploy: [2/4] bundle deploy -t $TARGET (definitions only; no app compute started)"
+	databricks bundle deploy -t "$TARGET" ${VAR_ARGS[@]+"${VAR_ARGS[@]}"}
+
+	# 3. GitHub token secret check (indexing is optional; never aborts a deploy).
+	echo "deploy: [3/4] GitHub token secret check (scope=$scope key=$key)"
+	secret_check "$scope" "$key"
+
+	# 4. Migrate (schema only) — alembic upgrade head as the developer identity. No grants:
+	#    no app SP pg role exists (no app was activated), and on dev the developer owns the
+	#    tables. Grants happen only when an app is later brought up (see the banner).
+	echo "deploy: [4/4] make migrate (schema only)"
+	make migrate TARGET="$TARGET"
+
+	# Closing banner. Nothing is serving: both app definitions shipped but neither's compute
+	# was started, so there is no app URL to print. Spell out how to bring each app up.
+	echo "deploy: DONE — resource definitions deployed and schema migrated; NO app was activated."
+	echo "deploy: To bring up the MCP app (activate + grant + first index): scripts/deploy.sh full $TARGET"
+	echo "deploy:   or just activate it: databricks bundle run code_search -t $TARGET"
+	echo "deploy: To bring up the webui app: make webui-wheel && databricks bundle run webui -t $TARGET"
+	echo "deploy: After activating an app, grant its SP:"
+	echo "deploy:   APP_SP_ROLE=\$(databricks apps get <app_name> -o json |"
+	echo "deploy:   jq -r .service_principal_client_id) make migrate TARGET=$TARGET ARGS=--apply-grants"
+}
+
 cmd_destroy() {
 	local project endpoint_name scope app_name webui_app_name catalog ans
 	project=$(req "$(jval lakebase_project_name)" "lakebase project name")
@@ -230,6 +286,7 @@ cmd_destroy() {
 
 case "$SUB" in
 full) cmd_full ;;
+deploy-only) cmd_deploy_only ;;
 destroy) cmd_destroy ;;
-*) die "unknown subcommand '$SUB' (expected: full | destroy)" ;;
+*) die "unknown subcommand '$SUB' (expected: full | deploy-only | destroy)" ;;
 esac
